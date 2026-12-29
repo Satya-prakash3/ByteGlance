@@ -174,3 +174,7 @@ cython_debug/
 .pypirc
 
 /dist/
+
+plan.md 
+AGENT.md
+project_structure.md
