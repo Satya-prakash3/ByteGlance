@@ -1,0 +1,30 @@
+[project]
+name = "byte-glance"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Satyaprakash Sethy", email = "satyaprakashsethy905@gmail.com" }
+]
+requires-python = ">=3.15.3"
+dependencies = [
+    "psutil==7.2.2",
+    "pyside6==6.12.1",
+]
+
+[project.scripts]
+byte-glance = "byte_glance:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-qt==4.5.0",
+    "ruff==0.17.8",
+]
+packaging = [
+    "pyinstaller==6.22.3",
+]
