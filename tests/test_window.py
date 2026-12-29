@@ -1,15 +1,20 @@
-from byte_glance.sampler import Sampler, read_totals
+from PySide6.QtCore import QPoint, QRect, QSettings, Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QCheckBox, QSystemTrayIcon
+
+from byte_glance.sampler import Sampler, read_interfaces
 from byte_glance.window import MonitorWindow
 
 
 def test_system_network_counters_are_available():
-    assert read_totals() is not None
+    assert read_interfaces()
 
 
-def test_monitor_updates_rates_and_closes(qtbot):
-    snapshots = iter([(0, 0), (2500, 1000)])
+def test_monitor_updates_rates_and_closes(qtbot, tmp_path):
+    snapshots = iter([{"eth0": (0, 0)}, {"eth0": (2500, 1000)}])
     times = iter([0, 1])
-    window = MonitorWindow(Sampler(snapshots.__next__, times.__next__))
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(snapshots.__next__, times.__next__), settings)
     qtbot.addWidget(window)
     window.show()
 
@@ -17,9 +22,290 @@ def test_monitor_updates_rates_and_closes(qtbot):
     assert window._upload.text() == "—"
 
     qtbot.waitUntil(
-        lambda: window._download.text() == "2.50 KB/s",
+        lambda: " ".join(window._download.text().split()) == "2.50 KB/s",
         timeout=5000,
     )
-    assert window._upload.text() == "1.00 KB/s"
+    assert " ".join(window._upload.text().split()) == "1.00 KB/s"
+    assert window._interface_label.text() == "Ethernet"
+    assert "eth0" in window._interface_label.toolTip()
     assert window.close()
     assert not window.isVisible()
+
+
+def test_adapter_selection_persists_and_recovers(qtbot, tmp_path):
+    path = str(tmp_path / "settings.ini")
+    settings = QSettings(path, QSettings.Format.IniFormat)
+    counters = {"eth0": (50, 40), "wifi": (5000, 2000)}
+    times = iter(range(20))
+    window = MonitorWindow(Sampler(counters.copy, times.__next__, lambda _: None), settings)
+    qtbot.addWidget(window)
+    window._timer.stop()
+
+    assert window._interfaces.currentText() == "Automatic"
+    counters["eth0"] = (60, 40)
+    window._refresh()
+
+    window._interfaces.setCurrentIndex(window._interfaces.findData("wifi"))
+    assert window._download.text() == "—"
+    counters["wifi"] = (5100, 2050)
+    window._refresh()
+    assert " ".join(window._download.text().split()) == "100.00 B/s"
+    assert " ".join(window._upload.text().split()) == "50.00 B/s"
+    window.close()
+    settings.sync()
+
+    del counters["wifi"]
+    restored = MonitorWindow(
+        Sampler(lambda: counters.copy(), times.__next__),
+        QSettings(path, QSettings.Format.IniFormat),
+    )
+    qtbot.addWidget(restored)
+    restored._timer.stop()
+    assert restored._interfaces.currentText() == "wifi (unavailable)"
+    assert restored._download.text() == "—"
+
+    counters["wifi"] = (100, 100)
+    restored._refresh()
+    assert restored._interfaces.currentText() == "wifi"
+    assert restored._download.text() == "—"
+    counters["wifi"] = (120, 100)
+    restored._refresh()
+    assert " ".join(restored._download.text().split()) == "20.00 B/s"
+
+    counters["wifi"] = None
+    restored._refresh()
+    assert restored._interfaces.currentText() == "wifi (unavailable)"
+    assert restored._download.text() == "—"
+
+
+def test_overlay_restores_appearance(qtbot, tmp_path, monkeypatch):
+    path = str(tmp_path / "settings.ini")
+    settings = QSettings(path, QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+    window._menu.actions()[0].trigger()
+    assert window._settings_dialog.isVisible()
+
+    window._opacity.setValue(55)
+    settings.setValue("metrics", "upload")
+    monkeypatch.setattr(
+        "byte_glance.window.QColorDialog.getColor", lambda *args: QColor("#aabbcc")
+    )
+    window._color_button.click()
+    settings.sync()
+    window.close()
+
+    restored = MonitorWindow(
+        Sampler(dict), QSettings(path, QSettings.Format.IniFormat)
+    )
+    qtbot.addWidget(restored)
+    restored.show()
+    assert restored.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    assert restored.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert restored.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert restored.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert restored._opacity_label.text() == "55%"
+    assert restored._color_button.text() == "#AABBCC"
+    assert restored._download.isVisible()
+    assert restored._upload.isVisible()
+
+
+def test_overlay_resizes_fonts_and_fades_only_the_background(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+
+    size = window.size()
+    font_size = window._download.font().pixelSize()
+    window.resize(size.width() * 2, size.height() * 2)
+    assert window.width() == size.width() * 2
+    assert window._download.font().pixelSize() > font_size
+
+    def capture_at(opacity):
+        window._opacity.setValue(opacity)
+        return window.grab().toImage()
+
+    full = capture_at(100)
+    faded = capture_at(25)
+    assert full.hasAlphaChannel() and faded.hasAlphaChannel()
+    assert full.pixelColor(full.width() // 2, 5).alpha() > 200
+    assert faded.pixelColor(faded.width() // 2, 5).alpha() < 70
+    metric = window._download
+    metric_origin = metric.mapTo(window, metric.rect().topLeft())
+    assert any(
+        faded.pixelColor(metric_origin.x() + x, metric_origin.y() + y).alpha() == 255
+        for x in range(metric.width())
+        for y in range(metric.height())
+    )
+
+
+def test_overlay_restores_geometry_and_recovers_offscreen_position(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+    window.setGeometry(QRect(75, 90, 240, 110))
+    saved = window.geometry()
+    window.close()
+
+    restored = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(restored)
+    restored.show()
+    assert restored.geometry() == saved
+
+    restored.move(-10000, -10000)
+    restored.close()
+    recovered = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(recovered)
+    recovered.show()
+    assert recovered.screen().availableGeometry().contains(recovered.geometry())
+    assert recovered.size() == saved.size()
+
+
+def test_tray_can_unlock_and_recovers_if_tray_disappears(qtbot, tmp_path, monkeypatch):
+    available = True
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: available)
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+    geometry = window.geometry()
+
+    action = window._click_through
+    assert action in window._tray.contextMenu().actions()
+    action.trigger()
+    assert window.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    assert window.isVisible()
+    assert window.geometry() == geometry
+
+    action.trigger()
+    assert not window.windowFlags() & Qt.WindowType.WindowTransparentForInput
+
+    action.trigger()
+    available = False
+    window._refresh()
+    assert not action.isEnabled()
+    assert not action.isChecked()
+    assert not window.windowFlags() & Qt.WindowType.WindowTransparentForInput
+
+
+def test_speed_display_smooths_samples_and_labels_wifi(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    counters = {"wlp2s0": (0, 0), "lo": (0, 0)}
+    times = iter(range(10))
+    window = MonitorWindow(Sampler(counters.copy, times.__next__), settings)
+    qtbot.addWidget(window)
+    window.show()
+    window._timer.stop()
+
+    assert window._interface_label.text() == "Wi-Fi"
+    assert "wlp2s0" in window._interface_label.toolTip()
+    counters["wlp2s0"] = (100, 100)
+    window._refresh()
+    assert window._download.text().split()[0] == "100.00"
+
+    counters["wlp2s0"] = (400, 100)
+    window._refresh()
+    assert window._download.text().split()[0] == "220.00"
+    assert window._upload.text().split()[0] == "40.00"
+    font = window._download.fontMetrics()
+    assert font.horizontalAdvance("1") == font.horizontalAdvance("8")
+
+
+def test_automatic_interface_follows_route_and_manual_selection_overrides(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    counters = {"eth0": (0, 0), "wlan0": (0, 0)}
+    active = "wlan0"
+    times = iter(range(10))
+    sampler = Sampler(counters.copy, times.__next__, lambda candidates: active)
+    window = MonitorWindow(sampler, settings)
+    qtbot.addWidget(window)
+    window._timer.stop()
+
+    assert window._interface_label.text() == "Wi-Fi"
+    counters.update(wlan0=(100, 50), eth0=(900, 900))
+    window._refresh()
+    assert window._download.text().split()[0] == "100.00"
+
+    active = "eth0"
+    window._refresh()
+    assert window._interface_label.text() == "Ethernet"
+    assert window._download.text() == "—"
+    counters.update(wlan0=(900, 900), eth0=(1100, 950))
+    window._refresh()
+    assert window._download.text().split()[0] == "200.00"
+
+    window._interfaces.setCurrentIndex(window._interfaces.findData("wlan0"))
+    assert window._interface_label.text() == "Wi-Fi"
+    assert not settings.value("automaticInterface", type=bool)
+
+
+def test_launch_at_login_toggle_manages_desktop_entry(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    command = tmp_path / "Byte Glance 100%" / "byte-glance"
+    entry = tmp_path / "autostart" / "byte-glance.desktop"
+    window = MonitorWindow(Sampler(dict), settings, login_command=command)
+    qtbot.addWidget(window)
+    checkbox = window._settings_dialog.findChild(QCheckBox)
+    assert not checkbox.isChecked()
+
+    checkbox.click()
+    escaped_command = str(command).replace("%", "%%")
+    assert f'Exec="{escaped_command}"' in entry.read_text()
+
+    reopened = MonitorWindow(Sampler(dict), settings, login_command=command)
+    qtbot.addWidget(reopened)
+    checkbox = reopened._settings_dialog.findChild(QCheckBox)
+    assert checkbox.isChecked()
+    checkbox.click()
+    assert not entry.exists()
+
+
+def test_overlay_snaps_to_screen_edges_after_moving(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+
+    bounds = window.screen().availableGeometry()
+    window.move(bounds.bottomRight() - QPoint(window.width() + 5, window.height() + 7))
+    qtbot.waitUntil(lambda: window.frameGeometry().bottomRight() == bounds.bottomRight())
+
+
+def test_traffic_history_uses_raw_rates_and_reset_rebaselines_totals(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    counters = {"eth0": (1000, 2000)}
+    times = iter(range(12))
+    window = MonitorWindow(Sampler(counters.copy, times.__next__), settings)
+    qtbot.addWidget(window)
+    window.show()
+    window._timer.stop()
+
+    counters["eth0"] = (1500, 2500)
+    window._refresh()
+    counters["eth0"] = (2500, 2600)
+    window._refresh()
+
+    action = next(action for action in window._menu.actions() if action.text() == "Traffic history")
+    action.trigger()
+    traffic = window._traffic
+    assert traffic.isVisible()
+    assert traffic.graph._samples[-1][1].download == 1000
+    assert "1.50 KB" in traffic._totals.text()
+    assert "600 B" in traffic._totals.text()
+    assert not traffic.graph.grab().isNull()
+
+    counters["eth0"] = (2600, 2800)
+    traffic.reset_button.click()
+    assert traffic._totals.text().count("0 B") == 2
+    assert len(traffic.graph._samples) == 3
+
+    counters["eth0"] = (2620, 2840)
+    window._refresh()
+    assert "20 B" in traffic._totals.text()
+    assert "40 B" in traffic._totals.text()
+    window.close()
+    assert not traffic.isVisible()

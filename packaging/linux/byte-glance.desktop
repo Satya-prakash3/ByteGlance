@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Byte Glance
+Comment=Monitor download and upload speeds
+Exec=/usr/bin/byte-glance
+Icon=byte-glance
+Terminal=false
+Categories=Network;Monitor;
