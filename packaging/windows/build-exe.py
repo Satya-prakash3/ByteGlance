@@ -16,7 +16,7 @@ def main() -> None:
     packaging = Path(__file__).resolve().parent
     project = packaging.parents[1]
     source = project / "src"
-    logo = source / "byte_glance" / "byte-glance.png"
+    assets = source / "byte_glance" / "assets"
     with TemporaryDirectory(prefix="byte-glance-build-") as temporary:
         work = Path(temporary)
         launcher = work / "launcher.py"
@@ -30,7 +30,7 @@ def main() -> None:
                 sys.executable, "-m", "PyInstaller",
                 "--noconfirm", "--onefile", "--windowed", "--name", "ByteGlance",
                 "--icon", str(packaging / "byte-glance.ico"),
-                "--add-data", f"{logo}:byte_glance",
+                "--add-data", f"{assets}:byte_glance/assets",
                 "--paths", str(source), "--distpath", str(work / "dist"),
                 "--workpath", str(work / "build"), "--specpath", str(work),
                 str(launcher),

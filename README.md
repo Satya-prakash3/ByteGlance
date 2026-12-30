@@ -1,6 +1,19 @@
 # Byte Glance
 
-Byte Glance is a compact desktop overlay for download and upload speeds. Open **Traffic history** from the tray icon or the overlay’s right-click menu to see the last five minutes of activity and reset the current session’s totals.
+Byte Glance is a compact desktop overlay for download and upload speeds. Open **Traffic history** from the tray icon or the overlay’s right-click menu to see up to one hour of network, CPU, memory, and disk activity for the current session.
+
+## Development
+
+Run the app with `uv run byte-glance` or `uv run python -m byte_glance`.
+
+- `src/byte_glance/__init__.py` exposes the release version, codename, and launcher.
+- `src/byte_glance/app.py` starts Qt and creates the monitor window.
+- `src/byte_glance/monitoring/` owns Qt-independent network and system sampling.
+- `src/byte_glance/ui/` contains the overlay, Traffic History dialog, and chart rendering.
+- `src/byte_glance/assets/` holds the logo and other runtime images.
+- `src/byte_glance/autostart.py` manages the Linux launch-at-login entry.
+
+When preparing a release, keep `__version__` and the project version in `pyproject.toml` in sync.
 
 ## Install on Kali
 

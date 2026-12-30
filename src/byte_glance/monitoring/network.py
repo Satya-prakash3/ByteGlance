@@ -1,3 +1,5 @@
+"""Sample interface counters and calculate network throughput."""
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +38,7 @@ def read_interfaces() -> Interfaces:
     counters = psutil.net_io_counters(pernic=True, nowrap=False)
     try:
         statuses = psutil.net_if_stats()
-    except (OSError, psutil.Error):
+    except OSError, psutil.Error:
         # Some environments permit byte counters but restrict link status.
         statuses = {}
     return {
@@ -50,7 +52,7 @@ def read_interfaces() -> Interfaces:
 def default_route_interface(candidates: list[str]) -> str | None:
     try:
         addresses = psutil.net_if_addrs()
-    except (OSError, psutil.Error):
+    except OSError, psutil.Error:
         return None
     # Connecting a UDP socket selects a local address without sending a datagram.
     for family, destination in (
@@ -102,13 +104,14 @@ class Sampler:
     def sample(self) -> Rates | None:
         try:
             self.interfaces = self._read()
-        except (OSError, psutil.Error):
+        except OSError, psutil.Error:
             self.interfaces = {}
 
         self.active_interface = self._interface
         if self._automatic:
             candidates = [
-                name for name, totals in self.interfaces.items()
+                name
+                for name, totals in self.interfaces.items()
                 if totals is not None and name.casefold() not in ("lo", "lo0")
             ]
             if len(candidates) == 1:

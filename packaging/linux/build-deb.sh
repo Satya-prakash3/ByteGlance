@@ -22,7 +22,7 @@ PY
 
 "$python" -m PyInstaller --noconfirm --onedir --name byte-glance \
     --workpath "$work/build" --distpath "$work/frozen" --specpath "$work" \
-    --add-data "$root/src/byte_glance/byte-glance.png:byte_glance" \
+    --add-data "$root/src/byte_glance/assets:byte_glance/assets" \
     --paths "$root/src" "$work/launcher.py"
 
 package="$work/package"
@@ -31,7 +31,7 @@ cp -a "$work/frozen/byte-glance" "$package/usr/lib/"
 ln -s ../lib/byte-glance/byte-glance "$package/usr/bin/byte-glance"
 install -Dm644 packaging/linux/byte-glance.desktop \
     "$package/usr/share/applications/byte-glance.desktop"
-install -Dm644 src/byte_glance/byte-glance.png "$package/usr/share/pixmaps/byte-glance.png"
+install -Dm644 src/byte_glance/assets/byte-glance.png "$package/usr/share/pixmaps/byte-glance.png"
 
 # Use imported glibc versions from the native launcher and every bundled ELF library.
 glibc=$(

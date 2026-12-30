@@ -1,9 +1,18 @@
-from PySide6.QtCore import QPoint, QRect, QSettings, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, QSettings, Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QCheckBox, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QSystemTrayIcon,
+    QWidget,
+)
 
-from byte_glance.sampler import Sampler, read_interfaces
-from byte_glance.window import MonitorWindow
+from byte_glance.monitoring.network import Rates, Sampler, read_interfaces
+from byte_glance.monitoring.system import SystemMetrics
+from byte_glance.ui.charts import TrafficGraph
+from byte_glance.ui.history import HISTORY_CAPACITY, TrafficWindow
+from byte_glance.ui.overlay import MonitorWindow
 
 
 def test_system_network_counters_are_available():
@@ -90,7 +99,7 @@ def test_overlay_restores_appearance(qtbot, tmp_path, monkeypatch):
     window._opacity.setValue(55)
     settings.setValue("metrics", "upload")
     monkeypatch.setattr(
-        "byte_glance.window.QColorDialog.getColor", lambda *args: QColor("#aabbcc")
+        "byte_glance.ui.overlay.QColorDialog.getColor", lambda *args: QColor("#aabbcc")
     )
     window._color_button.click()
     settings.sync()
@@ -293,10 +302,16 @@ def test_traffic_history_uses_raw_rates_and_reset_rebaselines_totals(qtbot, tmp_
     action.trigger()
     traffic = window._traffic
     assert traffic.isVisible()
-    assert traffic.graph._samples[-1][1].download == 1000
+    stamp, network = traffic.graph._samples[-1]
+    assert network == (1000, 100)
+    assert traffic._system_graph._samples[-1][0] == stamp
+    assert traffic._disk_graph._samples[-1][0] == stamp
+    traffic.findChild(QComboBox).setCurrentIndex(0)
+    for graph in (traffic.graph, traffic._system_graph, traffic._disk_graph):
+        assert graph._range_seconds == 30
+        assert not graph.grab().isNull()
     assert "1.50 KB" in traffic._totals.text()
     assert "600 B" in traffic._totals.text()
-    assert not traffic.graph.grab().isNull()
 
     counters["eth0"] = (2600, 2800)
     traffic.reset_button.click()
@@ -309,3 +324,134 @@ def test_traffic_history_uses_raw_rates_and_reset_rebaselines_totals(qtbot, tmp_
     assert "40 B" in traffic._totals.text()
     window.close()
     assert not traffic.isVisible()
+
+
+def test_traffic_trend_suppresses_short_bursts_and_recovers_after_gaps(qtbot):
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    graph = TrafficGraph(parent, "Network", ("#71ccff", "#ffc172"), capacity=HISTORY_CAPACITY)
+    for stamp, value in enumerate((10, 10, 1000, 10, 100, 100), start=1):
+        graph.append(stamp, (value, 0))
+
+    assert graph._samples[2][1] == (1000, 0)
+    assert graph._trend[2][1] == (10, 0)
+    assert 10 < graph._trend[-1][1][0] < 100
+
+    graph.append(20, (50, None))
+    assert graph._trend[-2][1] == (None, None)
+    assert graph._trend[-1][1] == (50, None)
+
+
+def test_traffic_hover_links_charts_and_restores_live_values(qtbot, monkeypatch):
+    monkeypatch.setattr("byte_glance.ui.charts.monotonic", lambda: 100.0)
+    monkeypatch.setattr("byte_glance.ui.history.monotonic", lambda: 100.0)
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    dialog = TrafficWindow(parent)
+    dialog.append(85, Rates(1200, 2), SystemMetrics(25, 40, 800, 9))
+    dialog.append(100, Rates(3000, 4), SystemMetrics(50, 60, 900, 12))
+    dialog._set_range(30)
+    dialog.show()
+
+    qtbot.mouseMove(dialog.graph, dialog.graph._plot_rect().center().toPoint())
+    qtbot.waitUntil(lambda: dialog._cursor_time == 85)
+    assert all(graph._cursor_time == 85 for graph in dialog._graphs)
+    assert "1.20 KB/s" in dialog._readouts[0][0].text()
+    assert "25.0%" in dialog._readouts[1][0].text()
+    assert "800 B/s" in dialog._readouts[2][0].text()
+
+    QApplication.sendEvent(dialog.graph, QEvent(QEvent.Type.Leave))
+    assert all(graph._cursor_time is None for graph in dialog._graphs)
+    assert "3.00 KB/s" in dialog._readouts[0][0].text()
+
+
+def test_traffic_individual_hover_keeps_other_charts_live(qtbot, monkeypatch):
+    monkeypatch.setattr("byte_glance.ui.charts.monotonic", lambda: 100.0)
+    monkeypatch.setattr("byte_glance.ui.history.monotonic", lambda: 100.0)
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    dialog = TrafficWindow(parent)
+    dialog.append(85, Rates(1200, 2), SystemMetrics(25, 40, 800, 9))
+    dialog.append(100, Rates(3000, 4), SystemMetrics(50, 60, 900, 12))
+    dialog._hover_mode.setCurrentIndex(1)
+    dialog._display_mode.setCurrentIndex(1)
+    assert all(graph._show_raw for graph in dialog._graphs)
+
+    dialog._system_graph.time_hovered.emit(85.0)
+    assert dialog._system_graph._cursor_time == 85
+    assert dialog.graph._cursor_time is None
+    assert dialog._disk_graph._cursor_time is None
+    assert "25.0%" in dialog._readouts[1][0].text()
+    assert "3.00 KB/s" in dialog._readouts[0][0].text()
+    assert "900 B/s" in dialog._readouts[2][0].text()
+
+
+def test_traffic_choices_survive_dialog_and_app_reopen(qtbot, tmp_path):
+    filename = str(tmp_path / "settings.ini")
+    settings = QSettings(filename, QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window._open_traffic()
+    traffic = window._traffic
+    assert window._timer.interval() == 1000
+    ranges = traffic.findChild(QComboBox)
+    assert ranges.currentData() == 300
+    ranges.setCurrentIndex(ranges.findData(900))
+    traffic._display_mode.setCurrentIndex(1)
+    traffic._hover_mode.setCurrentIndex(1)
+    traffic.refresh_interval.setValue(250)
+    assert window._timer.interval() == 250
+
+    traffic.close()
+    window._open_traffic()
+    assert ranges.currentData() == 900
+    assert traffic._display_mode.currentData() is True
+    assert traffic._hover_mode.currentData() is False
+    window.close()
+    settings.sync()
+
+    restored_settings = QSettings(filename, QSettings.Format.IniFormat)
+    restored = MonitorWindow(Sampler(dict), restored_settings)
+    qtbot.addWidget(restored)
+    traffic = restored._traffic
+    assert restored._timer.interval() == 250
+    assert traffic.refresh_interval.value() == 250
+    assert traffic.findChild(QComboBox).currentData() == 900
+    assert traffic._hover_mode.currentData() is False
+    assert all(graph._range_seconds == 900 and graph._show_raw for graph in traffic._graphs)
+
+
+def test_traffic_keeps_an_hour_and_browses_all_charts_together(qtbot, monkeypatch):
+    monkeypatch.setattr("byte_glance.ui.charts.monotonic", lambda: 3601.0)
+    monkeypatch.setattr("byte_glance.ui.history.monotonic", lambda: 3601.0)
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    dialog = TrafficWindow(parent)
+    for stamp in range(3602):
+        dialog.append(stamp, Rates(stamp, 0), SystemMetrics(25, 40, 800, 9))
+
+    assert all(graph._samples[0][0] == 1 for graph in dialog._graphs)
+    ranges = dialog.findChild(QComboBox)
+    assert ranges.findData(900) >= 0
+    ranges.setCurrentIndex(ranges.findData(3600))
+    assert not dialog._history_slider.isEnabled()
+
+    ranges.setCurrentIndex(ranges.findData(300))
+    assert dialog._history_slider.maximum() == 3300
+    dialog._history_slider.setValue(3000)
+    assert all(graph._history_offset == 3000 for graph in dialog._graphs)
+    assert "601 B/s" in dialog._readouts[0][0].text()
+    dialog._live_button.click()
+    assert all(graph._history_offset == 0 for graph in dialog._graphs)
+    assert "3.60 KB/s" in dialog._readouts[0][0].text()
+
+
+def test_fastest_refresh_keeps_a_full_hour_of_samples(qtbot):
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    graph = TrafficGraph(parent, "Network", ("#71ccff", "#ffc172"), capacity=HISTORY_CAPACITY)
+    for index in range(14402):
+        graph.append(index / 4, (10, 1))
+
+    assert graph._samples[0][0] == graph._trend[0][0] == 0.25
+    assert graph._samples[-1][0] == 3600.25

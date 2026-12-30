@@ -1,5 +1,8 @@
+"""Floating monitor, tray controls, and application settings."""
+
 from html import escape
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import (
     QByteArray,
@@ -44,9 +47,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .autostart import linux_autostart_path, set_autostart
-from .sampler import Rates, Sampler, interface_medium
-from .traffic import TrafficWindow
+from ..autostart import linux_autostart_path, set_autostart
+from ..monitoring.network import Rates, Sampler, interface_medium
+from ..monitoring.system import SystemSampler
+from .history import TrafficWindow
 
 DEFAULT_COLOR = "#7be7d6"
 OVERLAY_WIDTH = 144
@@ -78,17 +82,25 @@ class OverlayPanel(QFrame):
         painter.setOpacity(self._background_opacity)
         painter.setBrush(QColor(12, 20, 34, 215))
         painter.setPen(QColor(166, 204, 228, 115))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
+        painter.drawRoundedRect(
+            QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9
+        )
         painter.end()
 
 
 class MonitorWindow(QWidget):
     def __init__(
-        self, sampler: Sampler, settings: QSettings, *, login_command: Path | None = None
+        self,
+        sampler: Sampler,
+        settings: QSettings,
+        *,
+        login_command: Path | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Byte Glance")
-        icon = QIcon(str(Path(__file__).with_name("byte-glance.png")))
+        icon = QIcon(
+            str(Path(__file__).resolve().parent.parent / "assets" / "byte-glance.png")
+        )
         self.setWindowIcon(icon)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -98,6 +110,7 @@ class MonitorWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._sampler = sampler
+        self._system_sampler = SystemSampler()
         self._settings = settings
         self._selected = settings.value("interface", "", type=str) or None
         self._automatic = settings.value(
@@ -164,7 +177,7 @@ class MonitorWindow(QWidget):
 
         self._menu = QMenu(self)
         self._menu.addAction("Settings", self._open_settings)
-        self._traffic = TrafficWindow(self)
+        self._traffic = TrafficWindow(self, settings=settings)
         self._traffic.reset_button.clicked.connect(self._reset_totals)
         self._menu.addAction("Traffic history", self._open_traffic)
         self._click_through = self._menu.addAction("Click-through")
@@ -220,7 +233,9 @@ class MonitorWindow(QWidget):
         self._apply_appearance()
 
         self._timer = QTimer(self)
-        self._timer.setInterval(1000)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(self._traffic.refresh_interval.value())
+        self._traffic.refresh_interval_changed.connect(self._timer.setInterval)
         self._timer.timeout.connect(self._refresh)
         self._refresh()
         self._timer.start()
@@ -274,7 +289,9 @@ class MonitorWindow(QWidget):
             QMessageBox.warning(self._settings_dialog, "Launch at login", str(error))
 
     def _choose_color(self) -> None:
-        color = QColorDialog.getColor(self._color, self._settings_dialog, "Metric color")
+        color = QColorDialog.getColor(
+            self._color, self._settings_dialog, "Metric color"
+        )
         if color.isValid():
             self._color = color
             self._apply_appearance()
@@ -342,14 +359,16 @@ class MonitorWindow(QWidget):
                 self._click_through.setChecked(False)
 
         rates = self._sampler.sample()
-        self._traffic.graph.append(rates)
+        now = monotonic()
+        self._traffic.append(now, rates, self._system_sampler.sample(now))
         if self._traffic.isVisible():
             self._traffic.update_totals(self._sampler.session_totals)
         self._refresh_interfaces()
         previous = self._displayed_rates
         if rates is not None and previous is not None:
             rates = Rates(
-                previous.download + RATE_SAMPLE_WEIGHT * (rates.download - previous.download),
+                previous.download
+                + RATE_SAMPLE_WEIGHT * (rates.download - previous.download),
                 previous.upload + RATE_SAMPLE_WEIGHT * (rates.upload - previous.upload),
             )
         self._displayed_rates = rates
@@ -362,7 +381,10 @@ class MonitorWindow(QWidget):
         if self._selected is not None:
             names.add(self._selected)
         choices = [("Automatic", AUTOMATIC_INTERFACE), ("All interfaces", None)] + [
-            (name if interfaces.get(name) is not None else f"{name} (unavailable)", name)
+            (
+                name if interfaces.get(name) is not None else f"{name} (unavailable)",
+                name,
+            )
             for name in sorted(names, key=lambda name: (name.casefold(), name))
         ]
         interface = self._sampler.active_interface
@@ -374,14 +396,21 @@ class MonitorWindow(QWidget):
                 interface = candidates[0]
         if choices != self._choices or interface != self._caption_interface:
             self._caption_interface = interface
-            self._interface_tooltip = next(label for label, name in choices if name == interface)
-            if self._sampler.active_interface is None and interface is not None and len(active) > 1:
+            self._interface_tooltip = next(
+                label for label, name in choices if name == interface
+            )
+            if (
+                self._sampler.active_interface is None
+                and interface is not None
+                and len(active) > 1
+            ):
                 self._interface_tooltip += " (All interfaces)"
             medium = interface_medium(interface) if interface is not None else None
             unavailable = interface is not None and interfaces.get(interface) is None
             self._interface_name = (
                 medium + (" (unavailable)" if unavailable else "")
-                if medium else self._interface_tooltip
+                if medium
+                else self._interface_tooltip
             )
             self._update_interface_caption()
 
@@ -397,9 +426,11 @@ class MonitorWindow(QWidget):
 
     def _update_interface_caption(self) -> None:
         caption = self._interface_label
-        caption.setText(caption.fontMetrics().elidedText(
-            self._interface_name, Qt.TextElideMode.ElideRight, caption.width()
-        ))
+        caption.setText(
+            caption.fontMetrics().elidedText(
+                self._interface_name, Qt.TextElideMode.ElideRight, caption.width()
+            )
+        )
         caption.setToolTip(f"<qt>{escape(self._interface_tooltip)}</qt>")
 
     def _select_interface(self, index: int) -> None:
