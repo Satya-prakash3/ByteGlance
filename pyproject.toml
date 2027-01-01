@@ -1,6 +1,6 @@
 [project]
 name = "byte-glance"
-version = "0.1.0"
+version = "0.2.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -11,6 +11,9 @@ dependencies = [
     "psutil==7.2.2",
     "pyside6==6.12.1",
 ]
+
+[tool.byte-glance]
+code-name = "Brisk Badger"
 
 [project.scripts]
 byte-glance = "byte_glance:main"

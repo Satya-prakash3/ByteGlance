@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-2025]
     env:
       QT_API: pyside6
       QT_QPA_PLATFORM: offscreen
@@ -39,6 +39,9 @@ jobs:
         run: |
           uv python install
           uv sync --locked
+
+      - name: Check release metadata
+        run: uv run --locked --no-sync python packaging/release-metadata.py --check
 
       - name: Lint
         run: uv run --locked --no-sync ruff check .

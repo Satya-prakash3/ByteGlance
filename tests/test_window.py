@@ -455,3 +455,121 @@ def test_fastest_refresh_keeps_a_full_hour_of_samples(qtbot):
 
     assert graph._samples[0][0] == graph._trend[0][0] == 0.25
     assert graph._samples[-1][0] == 3600.25
+
+
+def test_hidden_timeline_loads_latest_readings_on_show(qtbot, monkeypatch):
+    monkeypatch.setattr("byte_glance.ui.history.monotonic", lambda: 100.0)
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    dialog = TrafficWindow(parent)
+    dialog.append(100, Rates(3000, 4), SystemMetrics(50, 60, 900, 12))
+
+    assert "3.00 KB/s" not in dialog._readouts[0][0].text()
+    dialog.show()
+    assert "3.00 KB/s" in dialog._readouts[0][0].text()
+
+
+def test_packed_history_search_preserves_missing_readings_and_earlier_ties(qtbot):
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    graph = TrafficGraph(parent, "Network", ("#71ccff", "#ffc172"), capacity=3)
+    for stamp in range(1, 5):
+        graph.append(stamp, (None, stamp))
+
+    assert list(graph._samples.between(1, 3)) == [(2, (None, 2)), (3, (None, 3))]
+    assert graph.nearest_sample(2.5) == (2, (None, 2))
+    assert graph.nearest_sample(3.75) == (4, (None, 4))
+    assert graph.nearest_sample(6) is None
+
+
+def test_theme_switch_updates_charts_and_is_restored(qtbot, tmp_path):
+    from byte_glance.ui.theme import GRAPHITE
+
+    filename = str(tmp_path / "settings.ini")
+    settings = QSettings(filename, QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+
+    choices = window._theme_choice
+    choices.setCurrentIndex(choices.findData("graphite"))
+    assert window._theme is GRAPHITE
+    assert window._traffic.graph._colors == GRAPHITE.series[0]
+    assert GRAPHITE.series[0][0] in window._traffic._readouts[0][0].text()
+    assert GRAPHITE.background in window._settings_dialog.styleSheet()
+    assert GRAPHITE.surface in window._menu.styleSheet()
+    settings.sync()
+
+    restored = MonitorWindow(Sampler(dict), QSettings(filename, QSettings.Format.IniFormat))
+    qtbot.addWidget(restored)
+    assert restored._theme_choice.currentData() == "graphite"
+    assert restored._traffic._disk_graph._colors == GRAPHITE.series[2]
+
+
+def test_theme_text_and_chart_colors_remain_readable_on_contrasting_desktops():
+    from byte_glance.ui.theme import THEMES, blend, contrast_ratio, readable_color
+
+    for theme in THEMES.values():
+        background = QColor(theme.background)
+        surface = QColor(theme.surface)
+        worst_case = blend(background, QColor("white"), 0.1)
+        assert contrast_ratio(QColor(theme.text), worst_case) >= 4.5
+        assert contrast_ratio(QColor(theme.muted), worst_case) >= 4.5
+        assert contrast_ratio(QColor(theme.metric), worst_case) >= 4.5
+        assert all(
+            contrast_ratio(QColor(color), surface) >= 4.5
+            for pair in theme.series
+            for color in pair
+        )
+        adjusted = readable_color(worst_case, worst_case, QColor(theme.text))
+        assert contrast_ratio(QColor(adjusted), worst_case) >= 4.5
+
+
+def test_overlay_and_dialogs_stay_windowed_and_bounded(qtbot, tmp_path):
+    from byte_glance.ui.overlay import OVERLAY_MAXIMUM
+
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+    window.resize(4000, 4000)
+    assert window.size() == OVERLAY_MAXIMUM.boundedTo(window.maximumSize())
+    for widget in (window, window._traffic, window._settings_dialog):
+        widget.showMaximized()
+        assert not widget.isMaximized()
+        widget.showFullScreen()
+        assert not widget.isFullScreen()
+        assert widget.width() <= widget.maximumWidth()
+        assert widget.height() <= widget.maximumHeight()
+    for dialog in (window._traffic, window._settings_dialog):
+        assert not dialog.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint
+
+
+def test_legacy_light_setting_migrates_to_graphite(qtbot, tmp_path):
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    settings.setValue("theme", "light")
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    assert window._theme_choice.findData("light") == -1
+    assert window._theme_choice.currentText() == "Graphite"
+    assert settings.value("theme") == "graphite"
+
+
+def test_overlay_reopens_large_saved_geometry_in_normal_state(qtbot, tmp_path):
+    from byte_glance.ui.overlay import OVERLAY_MAXIMUM
+
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    old_window = QWidget()
+    qtbot.addWidget(old_window)
+    old_window.resize(800, 600)
+    old_window.showFullScreen()
+    settings.setValue("overlayGeometry", old_window.saveGeometry())
+    old_window.close()
+
+    window = MonitorWindow(Sampler(dict), settings)
+    qtbot.addWidget(window)
+    window.show()
+    assert not window.isFullScreen()
+    assert not window.isMaximized()
+    assert window.width() <= OVERLAY_MAXIMUM.width()
+    assert window.height() <= OVERLAY_MAXIMUM.height()
+    assert window.screen().availableGeometry().contains(window.geometry())

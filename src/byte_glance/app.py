@@ -27,10 +27,13 @@ def main() -> int:
             if sys.platform.startswith("linux") and os.access(executable, os.X_OK)
             else None
         )
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            login_command = Path(sys.executable)
         window = MonitorWindow(
             Sampler(),
             QSettings("Byte Glance", "Byte Glance"),
             login_command=login_command,
+            defer_initial_refresh=sys.platform == "win32",
         )
         window.show()
         return app.exec()

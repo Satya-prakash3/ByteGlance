@@ -1,7 +1,9 @@
 """Byte Glance package metadata and application entry point."""
 
-__version__ = "0.1.0"
-__CODE_NAME__ = "Rusty Camel"
+from ._release import __CODE_NAME__ as __CODE_NAME__
+from ._release import __VERSION__ as __VERSION__
+
+__version__ = __VERSION__
 
 
 def main() -> int:

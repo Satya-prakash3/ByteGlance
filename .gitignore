@@ -178,3 +178,5 @@ cython_debug/
 plan.md 
 AGENT.md
 project_structure.md
+# Local Windows build toolchain
+.windows-toolchain/

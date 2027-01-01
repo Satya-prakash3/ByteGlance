@@ -3,7 +3,8 @@
 from datetime import datetime, timedelta
 from time import monotonic
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, Signal
+from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -21,88 +23,45 @@ from PySide6.QtWidgets import (
 from ..monitoring.network import Rates, Totals
 from ..monitoring.system import SystemMetrics
 from .charts import DEFAULT_RANGE_SECONDS, HISTORY_SECONDS, TrafficGraph, format_bytes
+from .info import InfoView
 from .processes import ProcessesView
+from .theme import DARK, Theme, dialog_style
+from .window_bounds import DIALOG_FLAGS, WindowBounds
 
 MIN_REFRESH_MS = 100
 MAX_REFRESH_MS = 2000
 DEFAULT_REFRESH_MS = 1000
 HISTORY_CAPACITY = HISTORY_SECONDS * 1000 // MIN_REFRESH_MS + 1
-HISTORY_STYLE = """
-QDialog#trafficHistory { background: #10151f; }
-QDialog#trafficHistory QLabel { color: #edf2fa; }
-QDialog#trafficHistory QLabel#historyTitle { font-size: 25px; font-weight: 700; }
-QDialog#trafficHistory QLabel#muted { color: #aebbd0; }
-QDialog#trafficHistory QLabel#cardTitle { font-size: 14px; font-weight: 650; }
-QDialog#trafficHistory QFrame#historyCard {
-    background: #191f2d;
-    border: 1px solid #2c374a;
-    border-radius: 12px;
-}
-QDialog#trafficHistory QPushButton, QDialog#trafficHistory QComboBox,
-QDialog#trafficHistory QSpinBox {
-    background: #222c3f;
-    color: #edf2fa;
-    border: 1px solid #39475f;
-    border-radius: 7px;
-    padding: 7px 12px;
-}
-QDialog#trafficHistory QComboBox { padding-right: 22px; }
-QDialog#trafficHistory QComboBox::drop-down { width: 20px; }
-QDialog#trafficHistory QComboBox QAbstractItemView {
-    background: #222c3f;
-    color: #edf2fa;
-    selection-background-color: #364967;
-}
-QDialog#trafficHistory QPushButton:hover, QDialog#trafficHistory QComboBox:hover {
-    background: #303d55;
-}
-QDialog#trafficHistory QTabWidget::pane { border: 0; }
-QDialog#trafficHistory QTabBar::tab {
-    background: #191f2d;
-    color: #aebbd0;
-    padding: 8px 14px;
-    border-bottom: 2px solid transparent;
-}
-QDialog#trafficHistory QTabBar::tab:selected {
-    color: #edf2fa;
-    border-bottom-color: #74c7ff;
-}
-QDialog#trafficHistory QTableView {
-    color: #edf2fa;
-    background: #191f2d;
-    alternate-background-color: #1e2635;
-    border: 1px solid #2c374a;
-    selection-background-color: #364967;
-}
-QDialog#trafficHistory QHeaderView::section {
-    background: #222c3f;
-    color: #edf2fa;
-    padding: 6px;
-    border: none;
-}
-QDialog#trafficHistory QPushButton:focus, QDialog#trafficHistory QComboBox:focus,
-QDialog#trafficHistory QSpinBox:focus {
-    border-color: #74c7ff;
-}
-"""
 
 
 class TrafficWindow(QDialog):
     refresh_interval_changed = Signal(int)
 
-    def __init__(self, parent: QWidget, *, settings: QSettings | None = None) -> None:
-        super().__init__(parent)
+    def __init__(
+        self, parent: QWidget, *, settings: QSettings | None = None, theme: Theme = DARK
+    ) -> None:
+        super().__init__(parent, DIALOG_FLAGS)
+        self._bounds = WindowBounds(self, maximum=QSize(1000, 780), margin=34)
         self.setWindowTitle("Byte Glance Traffic History")
         self.setObjectName("trafficHistory")
-        self.setStyleSheet(HISTORY_STYLE)
-        self.resize(740, 650)
+        self._theme: Theme | None = None
+        self.resize(740, 700)
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
         tabs = QTabWidget()
         root.addWidget(tabs)
         timeline = QWidget()
-        tabs.addTab(timeline, "Timeline")
+        timeline.setObjectName("timelinePage")
+        timeline_scroll = QScrollArea()
+        timeline_scroll.setObjectName("timelineScroll")
+        timeline_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        timeline_scroll.setWidgetResizable(True)
+        timeline_scroll.setWidget(timeline)
+        timeline_scroll.viewport().setObjectName("timelineViewport")
+        tabs.addTab(timeline_scroll, "Timeline")
         tabs.addTab(ProcessesView(tabs), "Top Processes")
+        tabs.addTab(InfoView(tabs), "Info")
+        tabs.addTab(ProcessesView(tabs, applications=True), "Running Applications")
         layout = QVBoxLayout(timeline)
         layout.setContentsMargins(0, 12, 0, 0)
         layout.setSpacing(12)
@@ -154,17 +113,17 @@ class TrafficWindow(QDialog):
 
         self._readouts: list[tuple[QLabel, QLabel]] = []
         self.graph = self._add_chart(
-            layout, "Network", ("Download", "Upload"), ("#71ccff", "#ffc172")
+            layout, "Network", ("Download", "Upload"), theme.series[0]
         )
         self._system_graph = self._add_chart(
             layout,
             "CPU & Memory",
             ("CPU", "Memory"),
-            ("#77e0ba", "#ceafff"),
+            theme.series[1],
             percentage=True,
         )
         self._disk_graph = self._add_chart(
-            layout, "Disk Activity", ("Read", "Write"), ("#83aaff", "#ff9bb1")
+            layout, "Disk Activity", ("Read", "Write"), theme.series[2]
         )
 
         self._graphs = (self.graph, self._system_graph, self._disk_graph)
@@ -217,6 +176,28 @@ class TrafficWindow(QDialog):
         self._hover_mode.currentIndexChanged.connect(lambda: self._set_cursor(None))
         self._set_range(ranges.currentData())
         self._set_display_mode()
+        tabs.currentChanged.connect(self._sync_timeline)
+        self.set_theme(theme)
+
+    def set_theme(self, theme: Theme) -> None:
+        if theme is self._theme:
+            return
+        self._theme = theme
+        self.setPalette(theme.palette())
+        self.setStyleSheet(dialog_style(theme))
+        for graph, readings, colors in zip(self._graphs, self._readouts, theme.series):
+            graph.set_theme(theme, colors)
+            for label, color in zip(readings, colors):
+                label.setProperty("metricColor", color)
+        self._update_readouts()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._sync_timeline()
+
+    def _sync_timeline(self) -> None:
+        if self.graph.isVisible():
+            self._update_timeline(monotonic())
 
     def _restore_choices(self, settings: QSettings, ranges: QComboBox) -> None:
         self.refresh_interval.setValue(
@@ -284,7 +265,9 @@ class TrafficWindow(QDialog):
         text = "—"
         if value is not None:
             text = f"{value:.1f}%" if percentage else f"{format_bytes(value)}/s"
-        label.setText(f'<span style="color:{color}">{name}</span> &nbsp;<b>{text}</b>')
+        rendered = f'<span style="color:{color}">{name}</span> &nbsp;<b>{text}</b>'
+        if label.text() != rendered:
+            label.setText(rendered)
 
     def _set_range(self, seconds: int) -> None:
         self._range_seconds = seconds
@@ -314,7 +297,14 @@ class TrafficWindow(QDialog):
 
     def _inspect_time(self, graph: TrafficGraph, stamp: float | None) -> None:
         sample = graph.nearest_sample(stamp) if stamp is not None else None
-        self._set_cursor(sample[0] if sample is not None else None, graph)
+        selected = sample[0] if sample is not None else None
+        source = (
+            graph
+            if selected is not None and not self._hover_mode.currentData()
+            else None
+        )
+        if (selected, source) != (self._cursor_time, self._hovered_graph):
+            self._set_cursor(selected, source)
 
     def _set_cursor(
         self, stamp: float | None, source: TrafficGraph | None = None
@@ -353,6 +343,10 @@ class TrafficWindow(QDialog):
         self.graph.append(now, network)
         self._system_graph.append(now, (metrics.cpu, metrics.memory))
         self._disk_graph.append(now, (metrics.disk_read, metrics.disk_write))
+        if self.graph.isVisible():
+            self._update_timeline(now)
+
+    def _update_timeline(self, now: float) -> None:
         self._update_history_limit(now)
         if (
             self._cursor_time is not None
@@ -365,6 +359,6 @@ class TrafficWindow(QDialog):
 
     def update_totals(self, totals: Totals) -> None:
         downloaded, uploaded = totals
-        self._totals.setText(
-            f"↓ {format_bytes(downloaded)}   ↑ {format_bytes(uploaded)}"
-        )
+        text = f"↓ {format_bytes(downloaded)}   ↑ {format_bytes(uploaded)}"
+        if self._totals.text() != text:
+            self._totals.setText(text)

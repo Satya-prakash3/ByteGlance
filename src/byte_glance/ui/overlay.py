@@ -1,5 +1,8 @@
 """Floating monitor, tray controls, and application settings."""
 
+import sys
+from collections.abc import Callable
+from functools import partial
 from html import escape
 from pathlib import Path
 from time import monotonic
@@ -47,14 +50,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..autostart import linux_autostart_path, set_autostart
+from ..autostart import (
+    linux_autostart_path,
+    set_autostart,
+    set_windows_autostart,
+    windows_autostart_enabled,
+)
 from ..monitoring.network import Rates, Sampler, interface_medium
 from ..monitoring.system import SystemSampler
 from .history import TrafficWindow
+from .theme import DARK, THEMES, Theme, blend, dialog_style, menu_style, readable_color
+from .window_bounds import DIALOG_FLAGS, WindowBounds
 
-DEFAULT_COLOR = "#7be7d6"
+DEFAULT_OPACITY = 94
+CONTRAST_BACKING_BELOW = 90
+LEGACY_DEFAULT_COLOR = "#7be7d6"
 OVERLAY_WIDTH = 144
 OVERLAY_HEIGHT = 66
+OVERLAY_MAXIMUM = QSize(480, 220)
 RATE_SAMPLE_WEIGHT = 0.6
 AUTOMATIC_INTERFACE = 0
 SNAP_DISTANCE = 14
@@ -71,17 +84,20 @@ def format_rate(bytes_per_second: float) -> str:
 
 class OverlayPanel(QFrame):
     _background_opacity = 1.0
+    _theme = DARK
 
-    def set_background_opacity(self, opacity: int) -> None:
+    def set_background(self, theme: Theme, opacity: int) -> None:
+        self._theme = theme
         self._background_opacity = opacity / 100
         self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setOpacity(self._background_opacity)
-        painter.setBrush(QColor(12, 20, 34, 215))
-        painter.setPen(QColor(166, 204, 228, 115))
+        background = QColor(self._theme.background)
+        background.setAlphaF(self._background_opacity)
+        painter.setBrush(background)
+        painter.setPen(QColor(self._theme.border))
         painter.drawRoundedRect(
             QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9
         )
@@ -95,11 +111,14 @@ class MonitorWindow(QWidget):
         settings: QSettings,
         *,
         login_command: Path | None = None,
+        defer_initial_refresh: bool = False,
     ) -> None:
         super().__init__()
         self.setWindowTitle("Byte Glance")
+        assets = Path(__file__).resolve().parent.parent / "assets"
+        icon_path = assets / "byte-glance.ico"
         icon = QIcon(
-            str(Path(__file__).resolve().parent.parent / "assets" / "byte-glance.png")
+            str(icon_path if icon_path.is_file() else assets / "byte-glance.png")
         )
         self.setWindowIcon(icon)
         self.setWindowFlags(
@@ -112,6 +131,12 @@ class MonitorWindow(QWidget):
         self._sampler = sampler
         self._system_sampler = SystemSampler()
         self._settings = settings
+        theme_name = settings.value("theme", "dark", type=str)
+        if theme_name == "light":
+            theme_name = "graphite"
+        if theme_name not in THEMES:
+            theme_name = "dark"
+        self._theme = THEMES[theme_name]
         self._selected = settings.value("interface", "", type=str) or None
         self._automatic = settings.value(
             "automaticInterface", not settings.contains("interface"), type=bool
@@ -160,6 +185,7 @@ class MonitorWindow(QWidget):
             (2, "↑", "Upload", self._upload),
         ):
             direction = QLabel(symbol)
+            direction.setObjectName("direction")
             direction.setToolTip(name)
             value.setObjectName("metricValue")
             value.setAccessibleName(name)
@@ -174,10 +200,11 @@ class MonitorWindow(QWidget):
         grip.setAccessibleName("Resize Byte Glance")
         panel.addWidget(grip, 2, 2, Qt.AlignmentFlag.AlignBottom)
         self.setMinimumSize(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+        self._bounds = WindowBounds(self, maximum=OVERLAY_MAXIMUM, margin=28)
 
         self._menu = QMenu(self)
         self._menu.addAction("Settings", self._open_settings)
-        self._traffic = TrafficWindow(self, settings=settings)
+        self._traffic = TrafficWindow(self, settings=settings, theme=self._theme)
         self._traffic.reset_button.clicked.connect(self._reset_totals)
         self._menu.addAction("Traffic history", self._open_traffic)
         self._click_through = self._menu.addAction("Click-through")
@@ -191,36 +218,59 @@ class MonitorWindow(QWidget):
         if self._click_through.isEnabled():
             self._tray.show()
 
-        self._settings_dialog = QDialog(self)
+        self._settings_dialog = QDialog(
+            self, DIALOG_FLAGS | Qt.WindowType.WindowStaysOnTopHint
+        )
         self._settings_dialog.setWindowTitle("Byte Glance Settings")
-        self._settings_dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self._settings_bounds = WindowBounds(
+            self._settings_dialog, maximum=QSize(560, 480), margin=28
+        )
         form = QFormLayout(self._settings_dialog)
         self._interfaces = QComboBox()
         self._interfaces.currentIndexChanged.connect(self._select_interface)
         form.addRow("Interface", self._interfaces)
+        self._theme_choice = QComboBox()
+        self._theme_choice.setAccessibleName("Theme")
+        for key, theme in THEMES.items():
+            self._theme_choice.addItem(theme.name, key)
+        self._theme_choice.setCurrentIndex(self._theme_choice.findData(theme_name))
+        self._theme_choice.currentIndexChanged.connect(self._apply_theme)
+        form.addRow("Theme", self._theme_choice)
         self._opacity = QSlider(Qt.Orientation.Horizontal)
         self._opacity.setRange(10, 100)
-        self._opacity.setValue(settings.value("overlayOpacity", 48, type=int))
+        self._opacity.setValue(
+            settings.value("overlayOpacity", DEFAULT_OPACITY, type=int)
+        )
         self._opacity.valueChanged.connect(self._apply_appearance)
         self._opacity_label = QLabel()
         opacity_row = QHBoxLayout()
         opacity_row.addWidget(self._opacity, 1)
         opacity_row.addWidget(self._opacity_label)
         form.addRow("Background opacity", opacity_row)
-        self._color = QColor(settings.value("color", DEFAULT_COLOR, type=str))
-        if not self._color.isValid():
-            self._color = QColor(DEFAULT_COLOR)
+        color = settings.value("color", "", type=str)
+        if not settings.contains("theme") and color.lower() == LEGACY_DEFAULT_COLOR:
+            color = ""
+        saved_color = QColor(color)
+        self._color = saved_color if saved_color.isValid() else None
         self._color_button = QPushButton()
         self._color_button.clicked.connect(self._choose_color)
-        form.addRow("Metric color", self._color_button)
+        self._reset_color_button = QPushButton("Use theme color")
+        self._reset_color_button.clicked.connect(self._reset_color)
+        color_row = QHBoxLayout()
+        color_row.addWidget(self._color_button)
+        color_row.addWidget(self._reset_color_button)
+        form.addRow("Metric color", color_row)
         if login_command is not None:
             launch_at_login = QCheckBox("Launch at login")
-            autostart_path = linux_autostart_path()
-            launch_at_login.setChecked(autostart_path.is_file())
+            if sys.platform == "win32":
+                launch_at_login.setChecked(windows_autostart_enabled())
+                set_login = partial(set_windows_autostart, login_command)
+            else:
+                autostart_path = linux_autostart_path()
+                launch_at_login.setChecked(autostart_path.is_file())
+                set_login = partial(set_autostart, autostart_path, login_command)
             launch_at_login.toggled.connect(
-                lambda enabled: self._update_autostart(
-                    launch_at_login, autostart_path, login_command, enabled
-                )
+                partial(self._update_autostart, launch_at_login, set_login)
             )
             form.addRow(launch_at_login)
         done = QPushButton("Done")
@@ -230,14 +280,18 @@ class MonitorWindow(QWidget):
         geometry = settings.value("overlayGeometry", QByteArray(), type=QByteArray)
         if not geometry.isEmpty():
             self.restoreGeometry(geometry)
-        self._apply_appearance()
+        self._apply_theme()
 
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(self._traffic.refresh_interval.value())
         self._traffic.refresh_interval_changed.connect(self._timer.setInterval)
         self._timer.timeout.connect(self._refresh)
-        self._refresh()
+        if defer_initial_refresh:
+            # Give the Windows overlay a paint before querying network and disk.
+            QTimer.singleShot(60, self, self._refresh)
+        else:
+            self._refresh()
         self._timer.start()
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
@@ -279,10 +333,10 @@ class MonitorWindow(QWidget):
         self._traffic.update_totals(self._sampler.session_totals)
 
     def _update_autostart(
-        self, checkbox: QCheckBox, path: Path, executable: Path, enabled: bool
+        self, checkbox: QCheckBox, set_login: Callable[[bool], None], enabled: bool
     ) -> None:
         try:
-            set_autostart(path, executable, enabled)
+            set_login(enabled)
         except (OSError, ValueError) as error:
             with QSignalBlocker(checkbox):
                 checkbox.setChecked(not enabled)
@@ -290,31 +344,71 @@ class MonitorWindow(QWidget):
 
     def _choose_color(self) -> None:
         color = QColorDialog.getColor(
-            self._color, self._settings_dialog, "Metric color"
+            self._color or QColor(self._theme.metric),
+            self._settings_dialog,
+            "Metric color",
         )
         if color.isValid():
             self._color = color
             self._apply_appearance()
 
+    def _reset_color(self) -> None:
+        self._color = None
+        self._apply_appearance()
+
+    def _apply_theme(self) -> None:
+        choice = self._theme_choice.currentData()
+        self._theme = THEMES[choice]
+        palette = self._theme.palette()
+        self._settings.setValue("theme", choice)
+        self.setPalette(palette)
+        self._settings_dialog.setPalette(palette)
+        self._settings_dialog.setStyleSheet(dialog_style(self._theme))
+        self._menu.setPalette(palette)
+        self._menu.setStyleSheet(menu_style(self._theme))
+        self._traffic.set_theme(self._theme)
+        self._apply_appearance()
+
     def _apply_appearance(self) -> None:
-        color = self._color.name()
         opacity = self._opacity.value()
         self._opacity_label.setText(f"{opacity}%")
-        self._color_button.setText(color.upper())
-        self._settings.setValue("color", color)
+        self._color_button.setText(
+            self._color.name().upper() if self._color else "Choose color…"
+        )
+        self._reset_color_button.setEnabled(self._color is not None)
+        if self._color is None:
+            self._settings.remove("color")
+        else:
+            self._settings.setValue("color", self._color.name())
         self._settings.setValue("overlayOpacity", opacity)
-        self._panel.set_background_opacity(opacity)
+        self._panel.set_background(self._theme, opacity)
         self._scale_controls()
 
     def _scale_controls(self) -> None:
         scale = min(self.width() / OVERLAY_WIDTH, self.height() / OVERLAY_HEIGHT)
         caption_size = round(11 * scale)
         metric_size = round(13 * scale)
-        color = self._color.name()
+        backing = self._opacity.value() < CONTRAST_BACKING_BELOW
+        background = QColor(self._theme.background)
+        if not backing:
+            background = blend(
+                background, QColor("white"), 1 - self._opacity.value() / 100
+            )
+        metric = readable_color(
+            self._color or QColor(self._theme.metric),
+            background,
+            QColor(self._theme.text),
+        )
+        plate = (
+            f"background: {self._theme.background}; border-radius: 3px; padding: 0 2px;"
+            if backing
+            else ""
+        )
         self._panel.setStyleSheet(f"""
-            QLabel {{ color: #f1f6fb; font-size: {metric_size}px; }}
-            QLabel#interface {{ color: #c4d4e6; font-size: {caption_size}px; }}
-            QLabel#metricValue {{ color: {color}; font-weight: 700; }}
+            QLabel {{ color: {self._theme.text}; font-size: {metric_size}px; }}
+            QLabel#direction {{ {plate} }}
+            QLabel#interface {{ color: {self._theme.muted}; font-size: {caption_size}px; {plate} }}
+            QLabel#metricValue {{ color: {metric}; font-weight: 700; {plate} }}
         """)
         self._update_interface_caption()
 
@@ -428,7 +522,9 @@ class MonitorWindow(QWidget):
         caption = self._interface_label
         caption.setText(
             caption.fontMetrics().elidedText(
-                self._interface_name, Qt.TextElideMode.ElideRight, caption.width()
+                self._interface_name,
+                Qt.TextElideMode.ElideRight,
+                caption.contentsRect().width(),
             )
         )
         caption.setToolTip(f"<qt>{escape(self._interface_tooltip)}</qt>")

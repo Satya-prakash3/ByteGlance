@@ -1,14 +1,19 @@
 """Render time series and retain raw readings alongside smoothed trends."""
 
+from bisect import bisect_left, bisect_right
 from collections import deque
-from itertools import pairwise
-from math import expm1
+from collections.abc import Iterator
+from itertools import islice, pairwise
+from math import expm1, isnan, nan
 from statistics import median
+from struct import Struct
 from time import monotonic
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import QWidget
+
+from .theme import DARK, Theme
 
 HISTORY_SECONDS = 3600
 DEFAULT_RANGE_SECONDS = 300
@@ -26,6 +31,66 @@ def format_bytes(value: float) -> str:
 
 
 type GraphValues = tuple[float | None, float | None]
+
+
+type GraphSample = tuple[float, GraphValues]
+_SAMPLE = Struct("=ddd")
+_TIMESTAMP = Struct("=d")
+
+
+class SampleBuffer:
+    """Bounded history of packed timestamps and readings."""
+
+    def __init__(self, capacity: int) -> None:
+        self._records: deque[bytes] = deque(maxlen=capacity)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __getitem__(self, index: int) -> GraphSample:
+        return self._decode(self._records[index])
+
+    @staticmethod
+    def _decode(record: bytes) -> GraphSample:
+        stamp, first, second = _SAMPLE.unpack(record)
+        return stamp, (
+            None if isnan(first) else first,
+            None if isnan(second) else second,
+        )
+
+    @staticmethod
+    def _stamp(record: bytes) -> float:
+        return _TIMESTAMP.unpack_from(record)[0]
+
+    def append(self, stamp: float, values: GraphValues) -> None:
+        first, second = values
+        self._records.append(
+            _SAMPLE.pack(
+                stamp,
+                nan if first is None else first,
+                nan if second is None else second,
+            )
+        )
+
+    def expire(self, cutoff: float) -> None:
+        while self._records and self._stamp(self._records[0]) < cutoff:
+            self._records.popleft()
+
+    def between(self, start: float, end: float) -> Iterator[GraphSample]:
+        first = bisect_left(self._records, start, key=self._stamp)
+        last = bisect_right(self._records, end, lo=first, key=self._stamp)
+        return map(self._decode, islice(self._records, first, last))
+
+    def nearest(self, stamp: float) -> GraphSample | None:
+        if not self._records:
+            return None
+        after = bisect_left(self._records, stamp, key=self._stamp)
+        if after == 0:
+            return self[0]
+        if after == len(self):
+            return self[-1]
+        before, following = self[after - 1], self[after]
+        return before if stamp - before[0] <= following[0] - stamp else following
 
 
 class TrafficGraph(QWidget):
@@ -46,17 +111,23 @@ class TrafficGraph(QWidget):
         self.setMinimumHeight(75)
         self.setAccessibleName(f"{title} history")
         self._colors = colors
+        self._theme = DARK
         self._percentage = percentage
         self._range_seconds = DEFAULT_RANGE_SECONDS
         self._history_offset = 0
         self._show_raw = False
-        self._samples: deque[tuple[float, GraphValues]] = deque(maxlen=capacity)
+        self._samples = SampleBuffer(capacity)
 
-        self._trend: deque[tuple[float, GraphValues]] = deque(maxlen=capacity)
+        self._trend = SampleBuffer(capacity)
         self._recent: tuple[deque[float], deque[float]] = (
             deque(maxlen=TREND_WINDOW),
             deque(maxlen=TREND_WINDOW),
         )
+
+    def set_theme(self, theme: Theme, colors: tuple[str, str]) -> None:
+        self._theme = theme
+        self._colors = colors
+        self.update()
 
     def set_range(self, seconds: int) -> None:
         self._range_seconds = seconds
@@ -71,10 +142,8 @@ class TrafficGraph(QWidget):
         self.update()
 
     def append(self, now: float, values: GraphValues) -> None:
-        while self._samples and self._samples[0][0] < now - HISTORY_SECONDS:
-            self._samples.popleft()
-        while self._trend and self._trend[0][0] < now - HISTORY_SECONDS:
-            self._trend.popleft()
+        self._samples.expire(now - HISTORY_SECONDS)
+        self._trend.expire(now - HISTORY_SECONDS)
         previous = self._trend[-1] if self._trend else None
         elapsed = now - previous[0] if previous is not None else 0
         if not 0 < elapsed <= TREND_GAP_SECONDS:
@@ -82,10 +151,9 @@ class TrafficGraph(QWidget):
                 recent.clear()
             if previous is not None and elapsed > TREND_GAP_SECONDS:
                 # Leave the suspended interval blank in the plotted trend.
-                gap = (previous[0] + elapsed / 2, (None, None))
-                self._trend.append(gap)
+                self._trend.append(previous[0] + elapsed / 2, (None, None))
             previous = None
-        weight = -expm1(-elapsed / TREND_TIME_CONSTANT)
+        weight = -expm1(-elapsed / TREND_TIME_CONSTANT) if previous is not None else 0
         smoothed = []
         for index, (recent, value) in enumerate(zip(self._recent, values)):
             if value is None:
@@ -100,24 +168,28 @@ class TrafficGraph(QWidget):
                 smoothed.append(prior)
             else:
                 smoothed.append(prior + weight * (median(recent) - prior))
-        self._samples.append((now, values))
-        self._trend.append((now, (smoothed[0], smoothed[1])))
+        self._samples.append(now, values)
+        self._trend.append(now, (smoothed[0], smoothed[1]))
         if self.isVisible():
             self.update()
 
     @staticmethod
     def _draw_curve(
-        painter: QPainter, points: list[QPointF], baseline: float, fill: QColor
+        painter: QPainter,
+        coordinates: list[tuple[float, float]],
+        baseline: float,
+        fill: QColor,
     ) -> None:
-        if not points:
+        if not coordinates:
             return
-        if len(points) == 1:
-            painter.drawPoint(points[0])
+        first_x, first_y = coordinates[0]
+        if len(coordinates) == 1:
+            painter.drawPoint(QPointF(first_x, first_y))
             return
 
-        segments = list(pairwise(points))
         slopes = [
-            (end.y() - start.y()) / (end.x() - start.x()) for start, end in segments
+            (end_y - start_y) / (end_x - start_x)
+            for (start_x, start_y), (end_x, end_y) in pairwise(coordinates)
         ]
         tangents = [slopes[0]]
         for before, after in pairwise(slopes):
@@ -126,17 +198,22 @@ class TrafficGraph(QWidget):
             tangents.append(tangent)
         tangents.append(slopes[-1])
 
-        path = QPainterPath(points[0])
-        for (start, end), (incoming, outgoing) in zip(segments, pairwise(tangents)):
-            step = (end.x() - start.x()) / 3
+        path = QPainterPath(QPointF(first_x, first_y))
+        for ((start_x, start_y), (end_x, end_y)), (incoming, outgoing) in zip(
+            pairwise(coordinates), pairwise(tangents)
+        ):
+            step = (end_x - start_x) / 3
             path.cubicTo(
-                QPointF(start.x() + step, start.y() + step * incoming),
-                QPointF(end.x() - step, end.y() - step * outgoing),
-                end,
+                start_x + step,
+                start_y + step * incoming,
+                end_x - step,
+                end_y - step * outgoing,
+                end_x,
+                end_y,
             )
         area = QPainterPath(path)
-        area.lineTo(points[-1].x(), baseline)
-        area.lineTo(points[0].x(), baseline)
+        area.lineTo(coordinates[-1][0], baseline)
+        area.lineTo(first_x, baseline)
         area.closeSubpath()
         painter.fillPath(area, fill)
         painter.drawPath(path)
@@ -166,14 +243,15 @@ class TrafficGraph(QWidget):
         super().leaveEvent(event)
 
     def set_cursor(self, stamp: float | None) -> None:
-        self._cursor_time = stamp
-        self.update()
+        if stamp != self._cursor_time:
+            self._cursor_time = stamp
+            self.update()
 
     def nearest_sample(self, stamp: float) -> tuple[float, GraphValues] | None:
-        if not self._samples:
-            return None
-        nearest = min(self._samples, key=lambda sample: abs(sample[0] - stamp))
-        return nearest if abs(stamp - nearest[0]) <= TREND_GAP_SECONDS / 2 else None
+        nearest = self._samples.nearest(stamp)
+        if nearest is not None and abs(stamp - nearest[0]) <= TREND_GAP_SECONDS / 2:
+            return nearest
+        return None
 
     def values_at(self, stamp: float | None) -> GraphValues:
         if not self._samples:
@@ -196,11 +274,8 @@ class TrafficGraph(QWidget):
 
     def paintEvent(self, event: QPaintEvent) -> None:
         now = monotonic() - self._history_offset
-        samples = [
-            (stamp, pair)
-            for stamp, pair in (self._samples if self._show_raw else self._trend)
-            if now - self._range_seconds <= stamp <= now
-        ]
+        buffer = self._samples if self._show_raw else self._trend
+        samples = list(buffer.between(now - self._range_seconds, now))
         peak = (
             100
             if self._percentage
@@ -215,7 +290,7 @@ class TrafficGraph(QWidget):
         scale = "100%" if self._percentage else f"{format_bytes(peak)}/s"
         zero = "0%" if self._percentage else "0"
         graph = self._plot_rect()
-        painter.setPen(QColor("#aebbd0"))
+        painter.setPen(QColor(self._theme.muted))
         seconds = self._range_seconds
         left_label = self._time_label(seconds + self._history_offset)
         right_label = self._time_label(self._history_offset)
@@ -228,11 +303,11 @@ class TrafficGraph(QWidget):
         painter.drawText(QPointF(axis_x, graph.top() + font_height / 3), scale)
         painter.drawText(QPointF(axis_x, graph.bottom() + font_height / 3), zero)
 
-        painter.setPen(QColor("#334055"))
+        painter.setPen(QColor(self._theme.grid))
         for fraction in (0, 0.5, 1):
             y = graph.top() + graph.height() * fraction
             painter.drawLine(QPointF(graph.left(), y), QPointF(graph.right(), y))
-        painter.setPen(QColor("#293345"))
+        painter.setPen(QColor(self._theme.grid))
         for fraction in (0, 0.25, 0.5, 0.75, 1):
             x = graph.left() + graph.width() * fraction
             painter.drawLine(QPointF(x, graph.top()), QPointF(x, graph.bottom()))
@@ -245,7 +320,7 @@ class TrafficGraph(QWidget):
             painter.setPen(pen)
             fill = QColor(color)
             fill.setAlpha(28)
-            points: list[QPointF] = []
+            points: list[tuple[float, float]] = []
             previous_stamp = None
             for stamp, pair in samples:
                 if (
@@ -262,11 +337,11 @@ class TrafficGraph(QWidget):
                     continue
                 x = graph.right() - graph.width() * (now - stamp) / seconds
                 y = graph.bottom() - graph.height() * value / (peak or 1)
-                point = QPointF(x, y)
-                if points and x <= points[-1].x():
+                point = (x, y)
+                if points and x <= points[-1][0]:
                     self._draw_curve(painter, points, graph.bottom(), fill)
                     points.clear()
-                if len(points) > 1 and int(x) == int(points[-1].x()):
+                if len(points) > 1 and int(x) == int(points[-1][0]):
                     points[-1] = point
                 else:
                     points.append(point)
@@ -274,6 +349,6 @@ class TrafficGraph(QWidget):
         if self._cursor_time is not None:
             x = graph.right() - graph.width() * (now - self._cursor_time) / seconds
             if graph.left() <= x <= graph.right():
-                painter.setPen(QPen(QColor("#c5d3e7"), 1, Qt.PenStyle.DashLine))
+                painter.setPen(QPen(QColor(self._theme.muted), 1, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(x, graph.top()), QPointF(x, graph.bottom()))
         painter.end()

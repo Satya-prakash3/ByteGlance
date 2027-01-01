@@ -100,3 +100,31 @@ def test_top_processes_tab_refreshes_and_sorts_numerically(qtbot, monkeypatch):
 
     tabs.setCurrentIndex(0)
     assert model.rowCount() == 0
+
+
+def test_stop_processes_skips_reused_and_unverified_pids(monkeypatch):
+    signalled = []
+    inspected = []
+
+    class Process:
+        def __init__(self, pid):
+            self.pid = pid
+            inspected.append(pid)
+
+        def create_time(self):
+            return 20.0
+
+        def kill(self):
+            if self.pid == 44:
+                raise psutil.AccessDenied(self.pid)
+            signalled.append(self.pid)
+
+    monkeypatch.setattr(psutil, "Process", Process)
+    monkeypatch.setattr(processes, "getpid", lambda: 45)
+    result = processes.control_processes(
+        [(42, 20.0), (43, 10.0), (44, 20.0), (45, 20.0), (46, None)],
+        action=processes.ProcessAction.KILL,
+    )
+    assert inspected == [42, 43, 44]
+    assert signalled == [42]
+    assert result == processes.ProcessActionResult(requested=1, unavailable=3, failed=1)

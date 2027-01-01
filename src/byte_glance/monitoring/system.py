@@ -37,7 +37,7 @@ class SystemSampler:
         self._previous_disk = None
         try:
             disk = psutil.disk_io_counters(nowrap=False)
-        except OSError, psutil.Error:
+        except OSError, RuntimeError, psutil.Error:
             disk = None
         if disk is not None:
             self._previous_disk = (now, disk.read_bytes, disk.write_bytes)
